@@ -218,12 +218,35 @@ export default function FinancialAdvisorPage() {
           return all
         }
 
+        // fin_hours passed 1,000 rows YTD in late Oct 2026; Supabase returns max 1,000 rows per
+        // request, so page through (ordered by the unique key so pages don't skip or repeat).
+        async function fetchAllHours() {
+          const all: any[] = []
+          let from = 0
+          const pageSize = 1000
+          while (true) {
+            const { data, error } = await supabase
+              .from('fin_hours')
+              .select('date,tech_name,service_line,job_hours,drive_hours')
+              .gte('date', yearStart)
+              .order('date', { ascending: true })
+              .order('tech_name', { ascending: true })
+              .order('service_line', { ascending: true })
+              .range(from, from + pageSize - 1)
+            if (error) throw error
+            all.push(...(data || []))
+            if (!data || data.length < pageSize) break
+            from += pageSize
+          }
+          return all
+        }
+
         // Fetch all data in parallel
         const [invoices, lines, alertsRes, hoursRes, plRes, salaryRes, keyExpRes, subsRes, oemExpRes] = await Promise.all([
           fetchAllInvoices(),
           fetchAllLines(),
           supabase.from('fin_alerts').select('*').eq('acknowledged', false).order('fired_at', { ascending: false }),
-          supabase.from('fin_hours').select('date,tech_name,service_line,job_hours,drive_hours').gte('date', yearStart).range(0, 4999),
+          fetchAllHours().then(data => ({ data, error: null })),
           supabase.from('fin_monthly_pl').select('month,revenue,expenses,net_income,cogs').gte('month', yearStart).order('month', { ascending: true }),
           supabase.from('fin_tech_salaries').select('tech_name,annual_salary,monthly_salary,bonus_eligible,effective_date'),
           supabase.from('fin_expenses').select('vendor_name,amount,txn_date').in('vendor_name', ['Transponder Island', 'Locksmith Keyless', 'UHS']).gte('txn_date', yearStart),
