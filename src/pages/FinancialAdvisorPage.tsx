@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
 import { supabase } from '../lib/supabase'
+import SubscriptionRenewals from '../components/SubscriptionRenewals'
 import {
   TrendingUp,
   DollarSign,
@@ -155,6 +156,14 @@ export default function FinancialAdvisorPage() {
   const [keyCogs, setKeyCogs] = useState<number>(0)
   const [subscriptions, setSubscriptions] = useState<{ vendor: string; oem: string | null; service_line: string | null; term: string; cost: number; note: string | null }[]>([])
   const [oemDayPasses, setOemDayPasses] = useState<{ brand: string; passes: number; spend: number }[]>([])
+
+  async function reloadSubscriptions() {
+    const { data } = await supabase.from('fin_subscriptions').select('vendor,oem,service_line,pool,term,cost,note')
+    setSubscriptions((data || []).map((r: any) => ({
+      vendor: r.vendor, oem: r.oem, service_line: r.service_line,
+      term: r.term, cost: r.cost, note: r.note,
+    })))
+  }
 
   const [syncing, setSyncing] = useState(false)
   const [lastSynced, setLastSynced] = useState<string | null>(null)
@@ -1251,6 +1260,9 @@ export default function FinancialAdvisorPage() {
           })()}
         </div>
       )}
+
+      {/* ── Section 4b: Tool & Software Renewals ── */}
+      <SubscriptionRenewals onChanged={reloadSubscriptions} />
 
       {/* ── Section 5: Customers ── */}
       <div className="bg-[var(--color-surface)] rounded-xl p-4 space-y-3">
