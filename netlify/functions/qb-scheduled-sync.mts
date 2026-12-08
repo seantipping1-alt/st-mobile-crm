@@ -1,4 +1,5 @@
 import type { Context } from '@netlify/functions'
+import { loadFinalProfits, bonusFields } from '../lib/bonusSnapshot'
 
 const QB_API_BASE = 'https://quickbooks.api.intuit.com/v3'
 
@@ -320,14 +321,11 @@ export default async (_request: Request, _context: Context) => {
       totalExpenses = revenue - netIncome
       const profit = netIncome
 
-      // Calculate bonus rate using the sliding scale
-      const FLOOR = 14000, TOP = 20000, MIN_RATE = 0.02, MAX_RATE = 0.04
-      let bonusRate = 0
-      if (profit >= TOP) {
-        bonusRate = MAX_RATE
-      } else if (profit >= FLOOR) {
-        bonusRate = MIN_RATE + (MAX_RATE - MIN_RATE) * ((profit - FLOOR) / (TOP - FLOOR))
-      }
+      // Bonus rate: sliding scale on profit after paying back any carried
+      // down-month shortfall (rules in src/lib/bonusRules.ts)
+      const profitByMonth = await loadFinalProfits(supabaseUrl, supabaseKey)
+      const bonus = bonusFields(profitByMonth, monthKey, profit)
+      const bonusRate = bonus.bonus_rate
 
       const snapshot = {
         month: monthKey,
@@ -335,7 +333,7 @@ export default async (_request: Request, _context: Context) => {
         revenue,
         expenses: totalExpenses,
         profit,
-        bonus_rate: Math.round(bonusRate * 10000) / 10000,
+        ...bonus,
         days_elapsed: dayOfMonth,
         days_in_month: lastDay,
       }

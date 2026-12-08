@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
 import { supabase } from '../lib/supabase'
 import SubscriptionRenewals from '../components/SubscriptionRenewals'
+import { BONUS_FLOOR, BONUS_TOP, getBonusRate, getCarryoverIn } from '../lib/bonusRules'
 import {
   TrendingUp,
   DollarSign,
@@ -606,10 +607,13 @@ export default function FinancialAdvisorPage() {
 
   // P&L computed values
   const OWNER_TAKE_TARGET = 12_500
-  const BONUS_FLOOR = 14_000
-  const BONUS_TOP = 20_000
   const currentMonthKey = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`
   const currentPl = plData.find(p => p.month === currentMonthKey)
+  // Down-month rule (Dec 2026 on): shortfall from negative months comes off before bonus is figured
+  const plProfitByMonth: Record<string, number> = Object.fromEntries(plData.map(p => [p.month, p.net_income]))
+  const bonusProfitFor = (month: string, netIncome: number) => netIncome - getCarryoverIn(plProfitByMonth, month)
+  const currentCarryover = currentPl ? getCarryoverIn(plProfitByMonth, currentPl.month) : 0
+  const currentBonusProfit = currentPl ? currentPl.net_income - currentCarryover : 0
   const ytdNetIncome = plData.reduce((s, p) => s + p.net_income, 0)
   const avgMonthlyProfit = plData.length > 0 ? ytdNetIncome / plData.length : 0
   const netMargin = ytdRevenue > 0 ? ytdNetIncome / plData.reduce((s, p) => s + p.revenue, 0) : 0
@@ -773,20 +777,21 @@ export default function FinancialAdvisorPage() {
                 value={currentPl.net_income}
                 target={OWNER_TAKE_TARGET}
                 label={`${currentMonthLabel} Net Profit vs ${fmtK(OWNER_TAKE_TARGET)}/mo target`}
-                color={currentPl.net_income >= BONUS_TOP ? '#22C55E' : currentPl.net_income >= BONUS_FLOOR ? '#3B82F6' : currentPl.net_income >= OWNER_TAKE_TARGET ? '#F59E0B' : '#EF4444'}
+                color={currentBonusProfit >= BONUS_TOP ? '#22C55E' : currentBonusProfit >= BONUS_FLOOR ? '#3B82F6' : currentPl.net_income >= OWNER_TAKE_TARGET ? '#F59E0B' : '#EF4444'}
               />
             )}
             {currentPl && (
               <div className="flex items-center justify-between text-[10px] -mt-2">
                 <span className={`px-2 py-0.5 rounded-full font-medium ${
-                  currentPl.net_income >= BONUS_TOP ? 'bg-green-500/20 text-green-400' :
-                  currentPl.net_income >= BONUS_FLOOR ? 'bg-blue-500/20 text-blue-400' :
+                  currentBonusProfit >= BONUS_TOP ? 'bg-green-500/20 text-green-400' :
+                  currentBonusProfit >= BONUS_FLOOR ? 'bg-blue-500/20 text-blue-400' :
                   'text-[var(--color-muted)]'
                 }`}>
-                  {currentPl.net_income >= BONUS_TOP ? '✦ Bonus maxed (4%)' :
-                   currentPl.net_income >= BONUS_FLOOR ? `✦ Bonus zone (${(0.02 + 0.02 * ((currentPl.net_income - BONUS_FLOOR) / (BONUS_TOP - BONUS_FLOOR))).toFixed(1)}%)` :
+                  {currentBonusProfit >= BONUS_TOP ? '✦ Bonus maxed (4%)' :
+                   currentBonusProfit >= BONUS_FLOOR ? `✦ Bonus zone (${(getBonusRate(currentBonusProfit) * 100).toFixed(1)}%)` :
                    currentPl.net_income >= OWNER_TAKE_TARGET ? 'Below bonus floor' :
                    'Below owner take target'}
+                  {currentCarryover > 0 && ` · after −${fmt(currentCarryover)} carried`}
                 </span>
                 <span className="text-[var(--color-muted)]">Expenses: {fmt(currentPl.expenses + currentPl.cogs)}</span>
               </div>
@@ -831,7 +836,8 @@ export default function FinancialAdvisorPage() {
                     const profitHeight = profit > 0 ? Math.max(Math.round((profit / maxRev) * 72), 2) : 0
                     const isCurrentMonth = month === currentMonthKey
                     const revColor = isCurrentMonth ? 'var(--color-primary)' : revenue >= MONTHLY_TARGET ? '#22C55E' : revenue >= MONTHLY_TARGET * 0.8 ? '#F59E0B' : '#EF4444'
-                    const profitColor = profit >= BONUS_TOP ? '#22C55E' : profit >= BONUS_FLOOR ? '#3B82F6' : profit >= OWNER_TAKE_TARGET ? '#F59E0B' : '#EF4444'
+                    const bonusProfit = pl ? bonusProfitFor(month, profit) : profit
+                    const profitColor = bonusProfit >= BONUS_TOP ? '#22C55E' : bonusProfit >= BONUS_FLOOR ? '#3B82F6' : profit >= OWNER_TAKE_TARGET ? '#F59E0B' : '#EF4444'
                     const monthLabel = new Date(month + '-02').toLocaleString('default', { month: 'short' })
                     return (
                       <div key={month} className="flex flex-col items-center justify-end" style={{ height: '110px', width: '64px', flexShrink: 0 }}>
@@ -1333,7 +1339,7 @@ export default function FinancialAdvisorPage() {
               {plData.length > 0 && (() => {
                 const bestMonth = [...plData].sort((a, b) => b.net_income - a.net_income)[0]
                 const worstMonth = [...plData].sort((a, b) => a.net_income - b.net_income)[0]
-                const bonusMonths = plData.filter(p => p.net_income >= BONUS_FLOOR).length
+                const bonusMonths = plData.filter(p => bonusProfitFor(p.month, p.net_income) >= BONUS_FLOOR).length
                 return <>
                   <li className="flex items-start gap-2">
                     <span>{avgMonthlyProfit >= OWNER_TAKE_TARGET ? '✅' : '⚠️'}</span>

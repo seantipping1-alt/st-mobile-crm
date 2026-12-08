@@ -1,21 +1,11 @@
 import { useState, useEffect } from 'react'
 import { TrendingUp, TrendingDown, Target, Calendar, RefreshCw } from 'lucide-react'
-
-const FLOOR = 14000
-const TOP = 20000
-const MIN_RATE = 0.02
-const MAX_RATE = 0.04
+import { BONUS_FLOOR as FLOOR, BONUS_TOP as TOP, getBonusRate, getCarryoverIn } from '../lib/bonusRules'
 
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 
 function formatCurrency(amount: number): string {
   return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }).format(amount)
-}
-
-function getBonusRate(profit: number): number {
-  if (profit >= TOP) return MAX_RATE
-  if (profit >= FLOOR) return MIN_RATE + (MAX_RATE - MIN_RATE) * ((profit - FLOOR) / (TOP - FLOOR))
-  return 0
 }
 
 function getZoneLabel(profit: number): string {
@@ -39,6 +29,16 @@ interface Snapshot {
   bonus_rate: number
   days_elapsed: number
   days_in_month: number
+  carryover_in?: number | null
+  adjusted_profit?: number | null
+}
+
+/** Shortfall carried into a month: use what the server saved; fall back to figuring it here. */
+function carryoverFor(m: Snapshot, all: Snapshot[]): number {
+  if (m.carryover_in != null) return Number(m.carryover_in) || 0
+  const byMonth: Record<string, number> = {}
+  for (const s of all) byMonth[s.month] = Number(s.profit) || 0
+  return getCarryoverIn(byMonth, m.month)
 }
 
 export default function BonusTrackerPage() {
@@ -114,30 +114,34 @@ export default function BonusTrackerPage() {
   }
 
   const profit = current.profit
-  const rate = getBonusRate(profit)
-  const zoneLabel = getZoneLabel(profit)
-  const zoneColor = getZoneColor(profit)
+  // Down-month rule: any shortfall still owed from earlier months comes off first
+  const carryover = carryoverFor(current, data.months)
+  const bonusProfit = profit - carryover
+  const rate = getBonusRate(bonusProfit)
+  const zoneLabel = getZoneLabel(bonusProfit)
+  const zoneColor = getZoneColor(bonusProfit)
 
   // Projection based on pace
   const paceMultiplier = current.days_elapsed > 0 ? current.days_in_month / current.days_elapsed : 1
   const projectedRevenue = current.revenue * paceMultiplier
   const projectedExpenses = current.expenses * paceMultiplier
   const projectedProfit = projectedRevenue - projectedExpenses
-  const projectedRate = getBonusRate(projectedProfit)
-  const projectedZoneLabel = getZoneLabel(projectedProfit)
-  const projectedZoneColor = getZoneColor(projectedProfit)
+  const projectedBonusProfit = projectedProfit - carryover
+  const projectedRate = getBonusRate(projectedBonusProfit)
+  const projectedZoneLabel = getZoneLabel(projectedBonusProfit)
+  const projectedZoneColor = getZoneColor(projectedBonusProfit)
 
   // Progress bar: 0 to TOP, clamped
-  const progressPct = Math.min(Math.max(profit / TOP, 0), 1) * 100
+  const progressPct = Math.min(Math.max(bonusProfit / TOP, 0), 1) * 100
   const floorPct = (FLOOR / TOP) * 100
 
   // Month label
   const [yr, mo] = current.month.split('-')
   const monthLabel = `${MONTH_NAMES[parseInt(mo) - 1]} ${yr}`
 
-  // Revenue needed to hit floor (assuming expenses stay same)
-  const revenueToFloor = Math.max(0, FLOOR - profit)
-  const revenueToTop = Math.max(0, TOP - profit)
+  // Profit needed to hit floor / top (after any carried shortfall)
+  const revenueToFloor = Math.max(0, FLOOR - bonusProfit)
+  const revenueToTop = Math.max(0, TOP - bonusProfit)
 
   return (
     <div className="p-4 md:p-6 max-w-2xl md:max-w-5xl mx-auto space-y-4">
@@ -173,17 +177,31 @@ export default function BonusTrackerPage() {
           </div>
         </div>
 
+        {/* Carried shortfall from a down month */}
+        {carryover > 0 && (
+          <div className="rounded-lg p-3 text-xs space-y-1" style={{ background: '#EF444415', border: '1px solid #EF444440' }}>
+            <div className="flex justify-between">
+              <span className="text-red-300">Shortfall carried in from a down month</span>
+              <span className="font-semibold text-red-300">−{formatCurrency(carryover)}</span>
+            </div>
+            <div className="flex justify-between text-[var(--color-muted)]">
+              <span>Profit the bonus is figured on</span>
+              <span className="font-semibold text-white">{formatCurrency(bonusProfit)}</span>
+            </div>
+          </div>
+        )}
+
         {/* Status badge */}
         <div className="flex items-center gap-2">
           <span className="text-xs px-2 py-1 rounded-full font-medium" style={{ background: `${zoneColor}20`, color: zoneColor }}>
             {zoneLabel}
           </span>
-          {profit < FLOOR && (
+          {bonusProfit < FLOOR && (
             <span className="text-xs text-[var(--color-muted)]">
               {formatCurrency(revenueToFloor)} more profit to start bonus
             </span>
           )}
-          {profit >= FLOOR && profit < TOP && (
+          {bonusProfit >= FLOOR && bonusProfit < TOP && (
             <span className="text-xs text-[var(--color-muted)]">
               {formatCurrency(revenueToTop)} more profit to hit max rate
             </span>
@@ -200,9 +218,9 @@ export default function BonusTrackerPage() {
               className="h-full rounded-full transition-all duration-500"
               style={{
                 width: `${progressPct}%`,
-                background: profit >= TOP
+                background: bonusProfit >= TOP
                   ? 'linear-gradient(90deg, #F59E0B, #22C55E)'
-                  : profit >= FLOOR
+                  : bonusProfit >= FLOOR
                     ? 'linear-gradient(90deg, #F59E0B, #EAB308)'
                     : '#64748B',
               }}
@@ -269,6 +287,12 @@ export default function BonusTrackerPage() {
           and climbs to 4% at $20,000+. Below $14,000, no bonus that month. Calculated at month-end,
           paid the following month. Multiply the rate by your salary for your number.
         </p>
+        <p className="text-xs text-[var(--color-muted)] leading-relaxed mt-2">
+          Down months: if the shop finishes a month below $0, that shortfall carries into the next
+          month before any bonus is figured. We have to earn it back first, and it keeps carrying
+          until it's paid back. Example: one month ends at −$5,000 and the next does +$10,000. The
+          bonus is figured on $5,000, not $10,000. (Starts with December 2026.)
+        </p>
       </div>
 
       {/* Past Months */}
@@ -282,9 +306,11 @@ export default function BonusTrackerPage() {
             {pastMonths.map((m) => {
               const [y, mo2] = m.month.split('-')
               const mLabel = `${MONTH_NAMES[parseInt(mo2) - 1]} ${y}`
-              const mRate = getBonusRate(m.profit)
-              const mColor = getZoneColor(m.profit)
-              const mZone = getZoneLabel(m.profit)
+              const mCarry = carryoverFor(m, data.months)
+              const mBonusProfit = m.profit - mCarry
+              const mRate = getBonusRate(mBonusProfit)
+              const mColor = getZoneColor(mBonusProfit)
+              const mZone = getZoneLabel(mBonusProfit)
               return (
                 <div key={m.month} className="flex items-center justify-between py-2 border-b border-gray-800 last:border-0">
                   <div className="flex items-center gap-3">
@@ -294,7 +320,10 @@ export default function BonusTrackerPage() {
                     </span>
                   </div>
                   <div className="flex items-center gap-4">
-                    <span className="text-xs text-[var(--color-muted)]">{formatCurrency(m.profit)} profit</span>
+                    <span className="text-xs text-[var(--color-muted)]">
+                      {formatCurrency(m.profit)} profit
+                      {mCarry > 0 && <span className="text-red-300"> (−{formatCurrency(mCarry)} carried)</span>}
+                    </span>
                     <span className="text-sm font-semibold w-12 text-right" style={{ color: mColor }}>
                       {mRate > 0 ? `${(mRate * 100).toFixed(1)}%` : '—'}
                     </span>

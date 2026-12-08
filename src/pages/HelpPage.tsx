@@ -274,6 +274,7 @@ export default function HelpPage() {
             <li><span className="text-white">$20k+ profit</span> — 4% max rate</li>
           </ul>
           <p>The bonus is calculated as the rate times your annual salary per month. The projection shows where the month is heading based on current pace. Tap <span className="text-white">Refresh</span> to pull the latest numbers from QuickBooks.</p>
+          <p><span className="text-white">Down months:</span> if the shop finishes a month below $0, that shortfall carries into the next month before any bonus is figured, and keeps carrying until it's earned back. Example: −$5,000 one month, +$10,000 the next → the bonus is figured on $5,000 (no bonus, since that's under $14k). Starts with December 2026.</p>
         </Section>
 
         {/* SERVICES */}

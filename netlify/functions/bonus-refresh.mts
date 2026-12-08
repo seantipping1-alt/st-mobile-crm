@@ -1,4 +1,5 @@
 import type { Context } from '@netlify/functions'
+import { loadFinalProfits, bonusFields } from '../lib/bonusSnapshot'
 
 const QB_API_BASE = 'https://quickbooks.api.intuit.com/v3'
 
@@ -104,136 +105,96 @@ export default async (request: Request, _context: Context) => {
   try {
     const { accessToken, realmId } = await getValidAccessToken(supabaseUrl, supabaseKey, clientId, clientSecret)
 
-    // Pull live P&L for current month
     const now = new Date()
     const year = now.getUTCFullYear()
     const month = now.getUTCMonth() // 0-indexed
-    const startDate = `${year}-${String(month + 1).padStart(2, '0')}-01`
-    const lastDay = new Date(year, month + 1, 0).getDate()
-    const endDate = `${year}-${String(month + 1).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`
-    const monthKey = `${year}-${String(month + 1).padStart(2, '0')}`
     const today = now.toISOString().split('T')[0]
     const dayOfMonth = now.getUTCDate()
 
-    const plUrl = `${QB_API_BASE}/company/${realmId}/reports/ProfitAndLoss?start_date=${startDate}&end_date=${endDate}&accounting_method=Accrual&minorversion=65`
-    const plRes = await fetch(plUrl, {
-      headers: { 'Authorization': `Bearer ${accessToken}`, 'Accept': 'application/json' },
-    })
-    if (!plRes.ok) throw new Error(`P&L report error: ${plRes.status}`)
-    const plData = await plRes.json()
-
-    let revenue = 0, netIncome = 0
-    const rows = plData?.Rows?.Row || []
-    for (const row of rows) {
-      if (row.group === 'Income' && row.Summary) {
-        revenue = parseFloat(row.Summary.ColData?.[1]?.value || '0')
-      } else if (row.group === 'NetIncome' && row.Summary) {
-        netIncome = parseFloat(row.Summary.ColData?.[1]?.value || '0')
+    async function pullPL(y: number, m: number) {
+      const startDate = `${y}-${String(m + 1).padStart(2, '0')}-01`
+      const lastDay = new Date(y, m + 1, 0).getDate()
+      const endDate = `${y}-${String(m + 1).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`
+      const plUrl = `${QB_API_BASE}/company/${realmId}/reports/ProfitAndLoss?start_date=${startDate}&end_date=${endDate}&accounting_method=Accrual&minorversion=65`
+      const plRes = await fetch(plUrl, {
+        headers: { 'Authorization': `Bearer ${accessToken}`, 'Accept': 'application/json' },
+      })
+      if (!plRes.ok) return { ok: false as const, status: plRes.status, lastDay }
+      const plData = await plRes.json()
+      let revenue = 0, netIncome = 0
+      for (const row of (plData?.Rows?.Row || [])) {
+        if (row.group === 'Income' && row.Summary) {
+          revenue = parseFloat(row.Summary.ColData?.[1]?.value || '0')
+        } else if (row.group === 'NetIncome' && row.Summary) {
+          netIncome = parseFloat(row.Summary.ColData?.[1]?.value || '0')
+        }
       }
-    }
-    const totalExpenses = revenue - netIncome
-    const profit = netIncome
-
-    const FLOOR = 14000, TOP = 20000, MIN_RATE = 0.02, MAX_RATE = 0.04
-    let bonusRate = 0
-    if (profit >= TOP) {
-      bonusRate = MAX_RATE
-    } else if (profit >= FLOOR) {
-      bonusRate = MIN_RATE + (MAX_RATE - MIN_RATE) * ((profit - FLOOR) / (TOP - FLOOR))
+      return { ok: true as const, revenue, profit: netIncome, expenses: revenue - netIncome, lastDay }
     }
 
-    const snapshot = {
-      month: monthKey,
-      snapshot_date: today,
-      revenue,
-      expenses: totalExpenses,
-      profit,
-      bonus_rate: Math.round(bonusRate * 10000) / 10000,
-      days_elapsed: dayOfMonth,
-      days_in_month: lastDay,
+    async function upsertSnapshot(snapshot: Record<string, unknown>) {
+      return fetch(`${supabaseUrl}/rest/v1/bonus_snapshots?on_conflict=month,snapshot_date`, {
+        method: 'POST',
+        headers: {
+          'apikey': supabaseKey!,
+          'Authorization': `Bearer ${supabaseKey}`,
+          'Content-Type': 'application/json',
+          'Prefer': 'return=minimal,resolution=merge-duplicates',
+        },
+        body: JSON.stringify(snapshot),
+      })
     }
 
-    // Upsert snapshot
-    const snapshotRes = await fetch(`${supabaseUrl}/rest/v1/bonus_snapshots?on_conflict=month,snapshot_date`, {
-      method: 'POST',
-      headers: {
-        'apikey': supabaseKey,
-        'Authorization': `Bearer ${supabaseKey}`,
-        'Content-Type': 'application/json',
-        'Prefer': 'return=minimal,resolution=merge-duplicates',
-      },
-      body: JSON.stringify(snapshot),
-    })
-    if (!snapshotRes.ok) {
-      console.error('Bonus snapshot upsert failed:', await snapshotRes.text().catch(() => 'unknown'))
-    }
+    // Final profit per month (Dec 2026 on) — feeds the down-month carryover.
+    const profitByMonth = await loadFinalProfits(supabaseUrl, supabaseKey)
 
     // Re-snapshot previous month for the first 10 days of each new month
-    // (catches late QB categorization, weekend delays, backdated transactions)
+    // (catches late QB categorization, weekend delays, backdated transactions).
+    // Done BEFORE the current month so its final number feeds this month's carryover.
     if (dayOfMonth <= 10) {
       const prevDate = new Date(year, month - 1, 1)
       const prevYear = prevDate.getFullYear()
       const prevMonth = prevDate.getMonth()
-      const prevStartDate = `${prevYear}-${String(prevMonth + 1).padStart(2, '0')}-01`
-      const prevLastDay = new Date(prevYear, prevMonth + 1, 0).getDate()
-      const prevEndDate = `${prevYear}-${String(prevMonth + 1).padStart(2, '0')}-${String(prevLastDay).padStart(2, '0')}`
       const prevMonthKey = `${prevYear}-${String(prevMonth + 1).padStart(2, '0')}`
-
-      const prevPlUrl = `${QB_API_BASE}/company/${realmId}/reports/ProfitAndLoss?start_date=${prevStartDate}&end_date=${prevEndDate}&accounting_method=Accrual&minorversion=65`
-      const prevPlRes = await fetch(prevPlUrl, {
-        headers: { 'Authorization': `Bearer ${accessToken}`, 'Accept': 'application/json' },
-      })
-
-      if (prevPlRes.ok) {
-        const prevPlData = await prevPlRes.json()
-        let prevRevenue = 0, prevNetIncome = 0
-        const prevRows = prevPlData?.Rows?.Row || []
-        for (const row of prevRows) {
-          if (row.group === 'Income' && row.Summary) {
-            prevRevenue = parseFloat(row.Summary.ColData?.[1]?.value || '0')
-          } else if (row.group === 'NetIncome' && row.Summary) {
-            prevNetIncome = parseFloat(row.Summary.ColData?.[1]?.value || '0')
-          }
-        }
-        const prevTotalExpenses = prevRevenue - prevNetIncome
-        const prevProfit = prevNetIncome
-
-        let prevBonusRate = 0
-        if (prevProfit >= TOP) {
-          prevBonusRate = MAX_RATE
-        } else if (prevProfit >= FLOOR) {
-          prevBonusRate = MIN_RATE + (MAX_RATE - MIN_RATE) * ((prevProfit - FLOOR) / (TOP - FLOOR))
-        }
-
-        const prevSnapshot = {
+      const prev = await pullPL(prevYear, prevMonth)
+      if (prev.ok) {
+        const prevRes = await upsertSnapshot({
           month: prevMonthKey,
           snapshot_date: today,
-          revenue: prevRevenue,
-          expenses: prevTotalExpenses,
-          profit: prevProfit,
-          bonus_rate: Math.round(prevBonusRate * 10000) / 10000,
-          days_elapsed: prevLastDay,
-          days_in_month: prevLastDay,
-        }
-
-        const prevSnapshotRes = await fetch(`${supabaseUrl}/rest/v1/bonus_snapshots?on_conflict=month,snapshot_date`, {
-          method: 'POST',
-          headers: {
-            'apikey': supabaseKey,
-            'Authorization': `Bearer ${supabaseKey}`,
-            'Content-Type': 'application/json',
-            'Prefer': 'return=minimal,resolution=merge-duplicates',
-          },
-          body: JSON.stringify(prevSnapshot),
+          revenue: prev.revenue,
+          expenses: prev.expenses,
+          profit: prev.profit,
+          ...bonusFields(profitByMonth, prevMonthKey, prev.profit),
+          days_elapsed: prev.lastDay,
+          days_in_month: prev.lastDay,
         })
-        if (!prevSnapshotRes.ok) {
-          console.error('Previous month snapshot upsert failed:', await prevSnapshotRes.text().catch(() => 'unknown'))
+        if (!prevRes.ok) {
+          console.error('Previous month snapshot upsert failed:', await prevRes.text().catch(() => 'unknown'))
         } else {
+          profitByMonth[prevMonthKey] = prev.profit
           console.log(`Re-snapshotted previous month ${prevMonthKey} (day ${dayOfMonth} of new month)`)
         }
       } else {
-        console.warn('Could not pull previous month P&L:', prevPlRes.status)
+        console.warn('Could not pull previous month P&L:', prev.status)
       }
+    }
+
+    // Live P&L for current month
+    const monthKey = `${year}-${String(month + 1).padStart(2, '0')}`
+    const cur = await pullPL(year, month)
+    if (!cur.ok) throw new Error(`P&L report error: ${cur.status}`)
+    const snapshotRes = await upsertSnapshot({
+      month: monthKey,
+      snapshot_date: today,
+      revenue: cur.revenue,
+      expenses: cur.expenses,
+      profit: cur.profit,
+      ...bonusFields(profitByMonth, monthKey, cur.profit),
+      days_elapsed: dayOfMonth,
+      days_in_month: cur.lastDay,
+    })
+    if (!snapshotRes.ok) {
+      console.error('Bonus snapshot upsert failed:', await snapshotRes.text().catch(() => 'unknown'))
     }
 
     // Now return all months (same as bonus-data endpoint)
